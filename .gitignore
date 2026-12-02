@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Secrets, sessions & local config
+.env
+.env.*
+!.env.example
+config.json
+cookies.txt
+*.session
+*.cookies
+
+# Databases, manifests, logs & derivatives
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+manifest.json
+*manifest*.json
+*.log
+derivatives/
+state/
+
+# Downloaded Instagram media archives
+instagram-archive/
+downloads/
+media/
+data/
+saved/
+
+# macOS
+.DS_Store
