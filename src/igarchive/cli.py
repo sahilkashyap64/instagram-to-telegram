@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import click
@@ -708,6 +709,13 @@ def export_manifest(ctx: click.Context, output_path: Path) -> None:
     help="Telegram long-polling timeout in seconds.",
 )
 @click.option(
+    "--allow-user",
+    "allow_users",
+    multiple=True,
+    type=int,
+    help="Additional friend Telegram user ID to allowlist (can be repeated; also reads IGARCHIVE_ALLOWED_USER_IDS).",
+)
+@click.option(
     "--as-document",
     is_flag=True,
     default=False,
@@ -719,6 +727,12 @@ def export_manifest(ctx: click.Context, output_path: Path) -> None:
     default=False,
     help="Compress oversized (>50 MB) videos into a separate FFmpeg derivative.",
 )
+@click.option(
+    "--once",
+    is_flag=True,
+    default=False,
+    help="Poll queued Telegram messages once, archive them, and exit (ideal for Termux:Widget or scheduled runs).",
+)
 @click.pass_context
 def bot(
     ctx: click.Context,
@@ -726,10 +740,12 @@ def bot(
     cookies_from_browser: str | None,
     downloads_dir: Path,
     poll_timeout: int,
+    allow_users: tuple[int, ...],
     as_document: bool,
     compress_oversized: bool,
+    once: bool,
 ) -> None:
-    """Run the live single-user Instagram-to-Telegram saving bot (long polling)."""
+    """Run the live Instagram-to-Telegram saving bot (single-user or allowlisted friends, long polling)."""
     cfg = load_config(ctx.obj["config_path"])
     if not cfg.is_configured or cfg.chat_id is None or cfg.owner_user_id is None:
         raise click.ClickException(
@@ -742,51 +758,139 @@ def bot(
             "Telegram bot token not found in macOS Keychain or environment. Run `python -m igarchive setup`."
         )
 
-    console.print(
-        Panel(
-            f"Bot: [bold]@{cfg.bot_username}[/bold] (token from {token_source})\n"
-            f"Allowlisted Owner ID: [bold]{cfg.owner_user_id}[/bold]\n"
-            f"Archive Group: [bold]{cfg.chat_title}[/bold] (chat_id={cfg.chat_id})\n"
-            f"Downloads dir: {downloads_dir.expanduser().resolve()}\n"
-            f"Cookies: {cookies_file or cookies_from_browser or '<none (public/authorized posts only)>'}\n"
-            "Press Ctrl+C for graceful shutdown.",
-            title="igarchive Live Bot Running",
-            border_style="green",
-            expand=False,
-        )
-    )
+    extra_ids: list[int] = list(allow_users)
+    env_allowed = os.environ.get("IGARCHIVE_ALLOWED_USER_IDS", "").strip()
+    if env_allowed:
+        for tok in env_allowed.replace(";", ",").split(","):
+            tok = tok.strip()
+            if tok:
+                try:
+                    extra_ids.append(int(tok))
+                except ValueError as exc:
+                    raise click.ClickException(f"Invalid IGARCHIVE_ALLOWED_USER_IDS entry: '{tok}'") from exc
 
     downloader = GalleryDLDownloader(
         downloads_root=downloads_dir,
         cookies_file=cookies_file,
         cookies_from_browser=cookies_from_browser,
     )
-    allowed_replies = {int(cfg.chat_id), int(cfg.owner_user_id)}
 
-    with (
-        ArchiveDB(ctx.obj["db_path"]) as db,
-        TelegramClient(
+    with ArchiveDB(ctx.obj["db_path"]) as db:
+        # Compute initial allowed sets (ArchiveBot will also register owner & extra_ids + sync allowlists)
+        allowed_dest_chats = {int(cfg.chat_id)}
+        allowed_replies = {int(cfg.chat_id), int(cfg.owner_user_id), *extra_ids}
+        for u in db.list_bot_users(enabled_only=True):
+            allowed_replies.add(u.user_id)
+            if u.chat_id is not None:
+                allowed_dest_chats.add(u.chat_id)
+                allowed_replies.add(u.chat_id)
+
+        friend_count = len([u for u in db.list_bot_users(enabled_only=True) if u.role != "owner"])
+        console.print(
+            Panel(
+                f"Bot: [bold]@{cfg.bot_username}[/bold] (token from {token_source})\n"
+                f"Owner ID: [bold]{cfg.owner_user_id}[/bold] | Allowlisted friends in DB: [bold]{friend_count}[/bold] (+{len(extra_ids)} CLI/env)\n"
+                f"Primary Archive Group: [bold]{cfg.chat_title}[/bold] (chat_id={cfg.chat_id})\n"
+                f"Downloads dir: {downloads_dir.expanduser().resolve()}\n"
+                f"Cookies: {cookies_file or cookies_from_browser or '<none (public/authorized posts only)>'}\n"
+                "Press Ctrl+C for graceful shutdown.",
+                title="igarchive Live Bot Running",
+                border_style="green",
+                expand=False,
+            )
+        )
+
+        with TelegramClient(
             token,
             api_base_url=cfg.api_base_url,
-            allowed_chat_id=cfg.chat_id,
+            allowed_chat_ids=allowed_dest_chats,
             allowed_reply_chat_ids=allowed_replies,
-        ) as client,
-    ):
-        runner = ArchiveBot(
-            db=db,
-            config=cfg,
-            client=client,
-            downloader=downloader,
-            derivatives_dir=DEFAULT_DERIVATIVES_DIR,
-            as_document=as_document,
-            compress_oversized=compress_oversized,
-        )
-        try:
-            runner.run_forever(poll_timeout=poll_timeout)
-        except TelegramAPIError as exc:
-            raise click.ClickException(str(exc)) from exc
+        ) as client:
+            runner = ArchiveBot(
+                db=db,
+                config=cfg,
+                client=client,
+                downloader=downloader,
+                extra_allowed_user_ids=extra_ids,
+                derivatives_dir=DEFAULT_DERIVATIVES_DIR,
+                as_document=as_document,
+                compress_oversized=compress_oversized,
+            )
+            try:
+                if once:
+                    runner.run_forever(poll_timeout=2, max_loops=2)
+                else:
+                    runner.run_forever(poll_timeout=poll_timeout)
+            except TelegramAPIError as exc:
+                raise click.ClickException(str(exc)) from exc
 
     console.print("[yellow]igarchive bot stopped cleanly.[/yellow]")
+
+
+# ---------------------------------------------------------------------------
+# friends (multi-user allowlist CLI management)
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def friends() -> None:
+    """Manage allowlisted friends for multi-user live bot mode."""
+
+
+@friends.command("add")
+@click.argument("user_id", type=int)
+@click.option("--username", default=None, help="Optional Telegram username label.")
+@click.pass_context
+def friends_add(ctx: click.Context, user_id: int, username: str | None) -> None:
+    """Allowlist a friend's Telegram user ID so they can run /bind with their own private group."""
+    with ArchiveDB(ctx.obj["db_path"]) as db:
+        u = db.upsert_bot_user(user_id, role="friend", username=username, enabled=True)
+    console.print(
+        f"[green]Allowlisted friend user_id={u.user_id}.[/green] "
+        "They can now DM your bot `/bind` to link their own private Telegram forum group."
+    )
+
+
+@friends.command("remove")
+@click.argument("user_id", type=int)
+@click.pass_context
+def friends_remove(ctx: click.Context, user_id: int) -> None:
+    """Revoke a friend's access to the live bot."""
+    with ArchiveDB(ctx.obj["db_path"]) as db:
+        removed = db.disable_bot_user(user_id)
+    if removed:
+        console.print(f"[green]Revoked access for friend user_id={user_id}.[/green]")
+    else:
+        console.print(f"[yellow]User {user_id} not found as an active friend (owner cannot be removed).[/yellow]")
+
+
+@friends.command("list")
+@click.pass_context
+def friends_list(ctx: click.Context) -> None:
+    """List allowlisted bot users and their bound private Telegram groups."""
+    with ArchiveDB(ctx.obj["db_path"]) as db:
+        users = db.list_bot_users()
+    if not users:
+        console.print("[yellow]No bot users registered yet.[/yellow]")
+        return
+
+    table = Table(title="Allowlisted Bot Users")
+    table.add_column("User ID", justify="right")
+    table.add_column("Role")
+    table.add_column("Username")
+    table.add_column("Bound Group")
+    table.add_column("Chat ID", justify="right")
+    table.add_column("Status")
+    for u in users:
+        table.add_row(
+            str(u.user_id),
+            u.role,
+            f"@{u.username}" if u.username else "-",
+            u.chat_title or "[dim]not bound[/dim]",
+            str(u.chat_id) if u.chat_id else "-",
+            "[green]enabled[/green]" if u.enabled else "[red]disabled[/red]",
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":

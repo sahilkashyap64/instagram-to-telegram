@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.igarchive.bot</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO_DIR__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>igarchive</string>
+    <string>bot</string>
+    <!-- Optional: uncomment the next two lines to pass cookies.txt -->
+    <!-- <string>--cookies</string> -->
+    <!-- <string>__HOME__/Downloads/cookies.txt</string> -->
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO_DIR__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Include Homebrew PATH so ffmpeg, ffprobe, and gallery-dl are always found -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/share/igarchive/logs/bot.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/share/igarchive/logs/bot.stderr.log</string>
+</dict>
+</plist>

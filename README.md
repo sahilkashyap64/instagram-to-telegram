@@ -25,8 +25,8 @@ A local-first Python CLI and personal Telegram bot that archives your **Instagra
 - [Step 3 — Download Your Instagram Saved Collections](#step-3--download-your-instagram-saved-collections)
 - [Step 4 — Bulk Scan, Plan & Migrate](#step-4--bulk-scan-plan--migrate)
 - [Step 5 — Live On-Demand Saving Bot](#step-5--live-on-demand-saving-bot)
+- [Multi-Friend Mode & 24/7 Hosting (Android Termux, Raspberry Pi, Docker, VPS, macOS)](#multi-friend-mode--247-hosting)
 - [Incremental Sync & CLI Reference](#incremental-sync--cli-reference)
-- [Optional Docker Deployment](#optional-docker-deployment)
 - [Oversized Videos (>50 MB) & Local Bot API Server](#oversized-videos-50-mb--local-bot-api-server)
 - [Privacy, Security & Backups](#privacy-security--backups)
 - [Running Automated Tests](#running-automated-tests)
@@ -188,6 +188,21 @@ Press `Ctrl+C` for graceful shutdown. Any interrupted jobs are persisted in SQLi
 | `/status` | Show archive totals and bot job queue state |
 | `/retry` | Re-queue eligible `failed` jobs (never auto-retries `needs_manual_verification`) |
 | `/cancel [job_id]` | Cancel a `pending` or `awaiting_collection` job |
+| `/bind` | Bind your own private Telegram forum supergroup (multi-friend mode) |
+| `/addfriend`, `/removefriend`, `/friends` | *(Owner only)* Manage allowlisted friends |
+
+---
+
+## Multi-Friend Mode & 24/7 Hosting
+
+Want to run the bot without your laptop or share it with a small group of allowlisted friends (each with their own private Telegram forum group)?
+
+See the full **[Deployment & Multi-Friend Hosting Guide (`DEPLOY.md`)](DEPLOY.md)** for ready-to-run setups covering:
+- **Android Phone via Termux** ([`deploy/termux/`](deploy/termux/)) — 24/7 `tmux` + wake-lock or one-tap **Termux:Widget** `--once` sync (\$0/mo, residential IP!)
+- **Home Server / Raspberry Pi** ([`docker-compose.yml`](docker-compose.yml)) — `docker compose up -d`
+- **Cloud VPS + Tailscale Exit Node** — avoid Instagram datacenter IP blocks
+- **macOS Auto-Start (`launchd`)** ([`deploy/macos/`](deploy/macos/)) — opt-in background service
+- **Multi-Friend Allowlist** (`python -m igarchive friends add/list/remove`, `/addfriend`, `/bind`) with strict per-user isolation and zero Instagram password/cookie sharing.
 
 ---
 
@@ -204,23 +219,7 @@ python -m igarchive resume --execute              # Resume pending/incomplete up
 python -m igarchive retry-failed --execute        # Retry eligible failed uploads
 python -m igarchive report                        # List failed, uncertain, oversized & missing items
 python -m igarchive export-manifest -o manifest.json  # Export full SQLite archive manifest to JSON
-```
-
----
-
-## Optional Docker Deployment
-
-Run the live bot as an always-on background worker with persistent SQLite + downloads storage (long polling — no inbound ports needed):
-
-```bash
-docker build -t igarchive .
-
-# Copy .env.example to .env, add IGARCHIVE_BOT_TOKEN=..., chmod 600 .env
-docker run -d --name igarchive-bot --restart unless-stopped \
-  --env-file .env \
-  -v ~/.local/share/igarchive:/data \
-  -v ~/Downloads/cookies.txt:/data/cookies.txt:ro \
-  igarchive bot --downloads-dir /data/downloads --cookies /data/cookies.txt
+python -m igarchive friends list                  # List allowlisted multi-user bot friends
 ```
 
 ---

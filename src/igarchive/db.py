@@ -25,6 +25,20 @@ class CollectionRow:
     previous_names: list[str]
     created_at: str
     updated_at: str
+    owner_user_id: int | None = None
+
+
+@dataclass(slots=True)
+class BotUserRow:
+    user_id: int
+    username: str | None
+    role: str  # "owner" | "friend"
+    chat_id: int | None
+    chat_title: str | None
+    pending_bind_code: str | None
+    enabled: bool
+    created_at: str
+    updated_at: str
 
 
 @dataclass(slots=True)
@@ -109,6 +123,7 @@ class BotJobRow:
     attempt_count: int
     created_at: str
     updated_at: str
+    owner_user_id: int | None = None
 
 
 class ArchiveDB:
@@ -244,6 +259,7 @@ class ArchiveDB:
 
             CREATE TABLE IF NOT EXISTS bot_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_user_id INTEGER,
                 canonical_post_key TEXT NOT NULL,
                 canonical_url TEXT NOT NULL,
                 source_chat_id INTEGER NOT NULL,
@@ -260,15 +276,39 @@ class ArchiveDB:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                role TEXT NOT NULL DEFAULT 'friend',
+                chat_id INTEGER,
+                chat_title TEXT,
+                pending_bind_code TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_bot_jobs_state ON bot_jobs(state);
             CREATE INDEX IF NOT EXISTS idx_bot_jobs_post_key ON bot_jobs(canonical_post_key);
+            CREATE INDEX IF NOT EXISTS idx_bot_users_chat_id ON bot_users(chat_id);
             """
         )
+        # Backwards-compatible column migrations for existing single-user archive.db files
+        self._ensure_column("collections", "owner_user_id", "INTEGER")
+        self._ensure_column("bot_jobs", "owner_user_id", "INTEGER")
         self._conn.commit()
+
+    def _ensure_column(self, table: str, column: str, col_type: str) -> None:
+        existing_cols = {
+            row["name"]
+            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in existing_cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
     # --- Incremental Scan Sync ---
 
-    def ingest_scan(self, summary: ScanSummary) -> dict[str, int]:
+    def ingest_scan(self, summary: ScanSummary, owner_user_id: int | None = None) -> dict[str, int]:
         """Persist scanned collections, posts, memberships, and media assets incrementally.
 
         - Never removes previously archived posts or collections when files disappear locally.
@@ -276,7 +316,7 @@ class ArchiveDB:
         """
         stats = {"new_collections": 0, "new_posts": 0, "new_memberships": 0, "new_assets": 0}
         for col in summary.collections:
-            col_id, is_new_col = self._upsert_collection(col)
+            col_id, is_new_col = self._upsert_collection(col, owner_user_id=owner_user_id)
             if is_new_col:
                 stats["new_collections"] += 1
 
@@ -295,11 +335,35 @@ class ArchiveDB:
         self._conn.commit()
         return stats
 
-    def _upsert_collection(self, col: ImportedCollection) -> tuple[int, bool]:
+    def _upsert_collection(self, col: ImportedCollection, owner_user_id: int | None = None) -> tuple[int, bool]:
         now = _utc_now()
         source_str = str(col.source_dir)
 
-        # 1. Exact slug match
+        # If owner_user_id is specified, look up within that user's collections first
+        if owner_user_id is not None:
+            existing_user_col = self.get_collection(col.name, owner_user_id=owner_user_id, include_legacy_null=False)
+            if existing_user_col:
+                self._conn.execute(
+                    "UPDATE collections SET source_dir = COALESCE(?, source_dir), updated_at = ? WHERE id = ?",
+                    (source_str, now, existing_user_col.id),
+                )
+                return existing_user_col.id, False
+            base_slug = f"u{owner_user_id}-{col.slug}"
+            slug = base_slug
+            suffix = 2
+            while self._conn.execute("SELECT 1 FROM collections WHERE slug = ?", (slug,)).fetchone():
+                slug = f"{base_slug}-{suffix}"
+                suffix += 1
+            cur = self._conn.execute(
+                """
+                INSERT INTO collections (slug, name, source_dir, previous_names_json, owner_user_id, created_at, updated_at)
+                VALUES (?, ?, ?, '[]', ?, ?, ?)
+                """,
+                (slug, col.name, source_str, owner_user_id, now, now),
+            )
+            return int(cur.lastrowid), True
+
+        # 1. Exact slug match (legacy / primary owner)
         row = self._conn.execute(
             "SELECT id, name, previous_names_json FROM collections WHERE slug = ?",
             (col.slug,),
@@ -339,8 +403,8 @@ class ArchiveDB:
 
         cur = self._conn.execute(
             """
-            INSERT INTO collections (slug, name, source_dir, previous_names_json, created_at, updated_at)
-            VALUES (?, ?, ?, '[]', ?, ?)
+            INSERT INTO collections (slug, name, source_dir, previous_names_json, owner_user_id, created_at, updated_at)
+            VALUES (?, ?, ?, '[]', NULL, ?, ?)
             """,
             (col.slug, col.name, source_str, now, now),
         )
@@ -506,10 +570,41 @@ class ArchiveDB:
 
     # --- Query helpers ---
 
-    def list_collections(self) -> list[CollectionRow]:
-        rows = self._conn.execute(
-            "SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at FROM collections ORDER BY name COLLATE NOCASE"
-        ).fetchall()
+    def list_collections(
+        self,
+        *,
+        owner_user_id: int | None = None,
+        include_legacy_null: bool = True,
+    ) -> list[CollectionRow]:
+        if owner_user_id is not None:
+            if include_legacy_null:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at, owner_user_id
+                    FROM collections
+                    WHERE owner_user_id = ? OR owner_user_id IS NULL
+                    ORDER BY name COLLATE NOCASE
+                    """,
+                    (owner_user_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at, owner_user_id
+                    FROM collections
+                    WHERE owner_user_id = ?
+                    ORDER BY name COLLATE NOCASE
+                    """,
+                    (owner_user_id,),
+                ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at, owner_user_id
+                FROM collections
+                ORDER BY name COLLATE NOCASE
+                """
+            ).fetchall()
         return [
             CollectionRow(
                 id=r["id"],
@@ -519,13 +614,20 @@ class ArchiveDB:
                 previous_names=json.loads(r["previous_names_json"] or "[]"),
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
+                owner_user_id=r["owner_user_id"],
             )
             for r in rows
         ]
 
-    def get_collection(self, name_or_slug: str) -> CollectionRow | None:
+    def get_collection(
+        self,
+        name_or_slug: str,
+        *,
+        owner_user_id: int | None = None,
+        include_legacy_null: bool = True,
+    ) -> CollectionRow | None:
         target = name_or_slug.strip().lower()
-        for col in self.list_collections():
+        for col in self.list_collections(owner_user_id=owner_user_id, include_legacy_null=include_legacy_null):
             if col.name.lower() == target or col.slug.lower() == target:
                 return col
             if any(prev.lower() == target for prev in col.previous_names):
@@ -534,7 +636,10 @@ class ArchiveDB:
 
     def get_collection_by_id(self, collection_id: int) -> CollectionRow | None:
         r = self._conn.execute(
-            "SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at FROM collections WHERE id = ?",
+            """
+            SELECT id, slug, name, source_dir, previous_names_json, created_at, updated_at, owner_user_id
+            FROM collections WHERE id = ?
+            """,
             (collection_id,),
         ).fetchone()
         if not r:
@@ -547,6 +652,7 @@ class ArchiveDB:
             previous_names=json.loads(r["previous_names_json"] or "[]"),
             created_at=r["created_at"],
             updated_at=r["updated_at"],
+            owner_user_id=r["owner_user_id"],
         )
 
     def get_collection_posts(self, collection_id: int) -> list[tuple[PostRow, list[AssetRow]]]:
@@ -972,16 +1078,28 @@ class ArchiveDB:
 
     # --- Live Bot helpers & persistent job queue ---
 
-    def create_or_get_collection(self, name: str, source_dir: str | None = None) -> CollectionRow:
-        """Create a collection record (or return existing matching name/slug)."""
-        existing = self.get_collection(name)
+    def create_or_get_collection(
+        self,
+        name: str,
+        source_dir: str | None = None,
+        *,
+        owner_user_id: int | None = None,
+        include_legacy_null: bool = True,
+    ) -> CollectionRow:
+        """Create a collection record (or return existing matching name/slug for that user)."""
+        existing = self.get_collection(
+            name,
+            owner_user_id=owner_user_id,
+            include_legacy_null=include_legacy_null,
+        )
         if existing:
             return existing
         from igarchive.importer import slugify_collection
 
         now = _utc_now()
         clean_name = " ".join(name.strip().split())
-        base_slug = slugify_collection(clean_name)
+        raw_slug = slugify_collection(clean_name)
+        base_slug = f"u{owner_user_id}-{raw_slug}" if (owner_user_id is not None and not include_legacy_null) else raw_slug
         slug = base_slug
         suffix = 2
         while self._conn.execute("SELECT 1 FROM collections WHERE slug = ?", (slug,)).fetchone():
@@ -989,10 +1107,10 @@ class ArchiveDB:
             suffix += 1
         cur = self._conn.execute(
             """
-            INSERT INTO collections (slug, name, source_dir, previous_names_json, created_at, updated_at)
-            VALUES (?, ?, ?, '[]', ?, ?)
+            INSERT INTO collections (slug, name, source_dir, previous_names_json, owner_user_id, created_at, updated_at)
+            VALUES (?, ?, ?, '[]', ?, ?, ?)
             """,
-            (slug, clean_name, source_dir, now, now),
+            (slug, clean_name, source_dir, owner_user_id, now, now),
         )
         self._conn.commit()
         created = self.get_collection_by_id(int(cur.lastrowid))
@@ -1125,10 +1243,27 @@ class ArchiveDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def search_posts(self, chat_id: int, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    def search_posts(
+        self,
+        chat_id: int,
+        query: str,
+        limit: int = 10,
+        *,
+        owner_user_id: int | None = None,
+        include_legacy_null: bool = True,
+    ) -> list[dict[str, Any]]:
         like = f"%{query.strip()}%"
+        owner_clause = ""
+        params: list[Any] = [chat_id]
+        if owner_user_id is not None:
+            if include_legacy_null:
+                owner_clause = "AND (c.owner_user_id = ? OR c.owner_user_id IS NULL)"
+            else:
+                owner_clause = "AND c.owner_user_id = ?"
+            params.append(owner_user_id)
+        params.extend([like, like, like, like, limit])
         rows = self._conn.execute(
-            """
+            f"""
             SELECT p.canonical_post_key, p.creator_username, p.caption, p.source_url,
                    c.name AS collection_name, u.message_thread_id,
                    MIN(u.message_id) AS message_id
@@ -1137,15 +1272,18 @@ class ArchiveDB:
             JOIN collections c ON c.id = cp.collection_id
             LEFT JOIN uploads u ON u.post_id = p.id AND u.collection_id = c.id
                 AND u.chat_id = ? AND u.state = 'completed'
-            WHERE p.caption LIKE ? COLLATE NOCASE
-               OR COALESCE(p.creator_username, '') LIKE ? COLLATE NOCASE
-               OR COALESCE(p.shortcode, '') LIKE ? COLLATE NOCASE
-               OR c.name LIKE ? COLLATE NOCASE
+            WHERE 1=1 {owner_clause}
+              AND (
+                   p.caption LIKE ? COLLATE NOCASE
+                OR COALESCE(p.creator_username, '') LIKE ? COLLATE NOCASE
+                OR COALESCE(p.shortcode, '') LIKE ? COLLATE NOCASE
+                OR c.name LIKE ? COLLATE NOCASE
+              )
             GROUP BY c.id, p.id
             ORDER BY p.id DESC
             LIMIT ?
             """,
-            (chat_id, like, like, like, like, limit),
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1158,18 +1296,20 @@ class ArchiveDB:
         source_message_id: int | None = None,
         source_thread_id: int | None = None,
         target_collection_id: int | None = None,
+        owner_user_id: int | None = None,
         state: str = "pending",
     ) -> BotJobRow:
         now = _utc_now()
         cur = self._conn.execute(
             """
             INSERT INTO bot_jobs (
-                canonical_post_key, canonical_url, source_chat_id, source_message_id,
+                owner_user_id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
                 source_thread_id, target_collection_id, state, attempt_count,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
+                owner_user_id,
                 canonical_post_key,
                 canonical_url,
                 source_chat_id,
@@ -1189,7 +1329,7 @@ class ArchiveDB:
     def get_bot_job(self, job_id: int) -> BotJobRow | None:
         r = self._conn.execute(
             """
-            SELECT id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
+            SELECT id, owner_user_id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
                    source_thread_id, target_collection_id, state, error_message,
                    archived_chat_id, archived_thread_id, archived_message_id,
                    attempt_count, created_at, updated_at
@@ -1244,29 +1384,34 @@ class ArchiveDB:
         self._conn.commit()
         return self.get_bot_job(job_id)
 
-    def list_bot_jobs(self, state: str | None = None, limit: int = 25) -> list[BotJobRow]:
+    def list_bot_jobs(
+        self,
+        state: str | None = None,
+        limit: int = 25,
+        *,
+        owner_user_id: int | None = None,
+    ) -> list[BotJobRow]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if state:
-            rows = self._conn.execute(
-                """
-                SELECT id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
-                       source_thread_id, target_collection_id, state, error_message,
-                       archived_chat_id, archived_thread_id, archived_message_id,
-                       attempt_count, created_at, updated_at
-                FROM bot_jobs WHERE state = ? ORDER BY id ASC LIMIT ?
-                """,
-                (state, limit),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                """
-                SELECT id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
-                       source_thread_id, target_collection_id, state, error_message,
-                       archived_chat_id, archived_thread_id, archived_message_id,
-                       attempt_count, created_at, updated_at
-                FROM bot_jobs ORDER BY id DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            clauses.append("state = ?")
+            params.append(state)
+        if owner_user_id is not None:
+            clauses.append("owner_user_id = ?")
+            params.append(owner_user_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ORDER BY id ASC" if state else "ORDER BY id DESC"
+        params.append(limit)
+        rows = self._conn.execute(
+            f"""
+            SELECT id, owner_user_id, canonical_post_key, canonical_url, source_chat_id, source_message_id,
+                   source_thread_id, target_collection_id, state, error_message,
+                   archived_chat_id, archived_thread_id, archived_message_id,
+                   attempt_count, created_at, updated_at
+            FROM bot_jobs {where} {order} LIMIT ?
+            """,
+            params,
+        ).fetchall()
         return [BotJobRow(**dict(r)) for r in rows]
 
     def recover_interrupted_jobs(self) -> dict[str, int]:
@@ -1297,41 +1442,217 @@ class ArchiveDB:
         self._conn.commit()
         return {"reset_to_pending": int(c1), "marked_manual_verification": int(c2)}
 
-    def retry_failed_bot_jobs(self) -> int:
+    def retry_failed_bot_jobs(self, *, owner_user_id: int | None = None) -> int:
         """Re-queue eligible `failed` jobs that have a target collection (never retries needs_manual_verification)."""
-        cur = self._conn.execute(
-            """
-            UPDATE bot_jobs
-            SET state = 'pending', error_message = NULL, updated_at = ?
-            WHERE state = 'failed' AND target_collection_id IS NOT NULL
-            """,
-            (_utc_now(),),
-        )
+        if owner_user_id is not None:
+            cur = self._conn.execute(
+                """
+                UPDATE bot_jobs
+                SET state = 'pending', error_message = NULL, updated_at = ?
+                WHERE state = 'failed' AND target_collection_id IS NOT NULL AND owner_user_id = ?
+                """,
+                (_utc_now(), owner_user_id),
+            )
+        else:
+            cur = self._conn.execute(
+                """
+                UPDATE bot_jobs
+                SET state = 'pending', error_message = NULL, updated_at = ?
+                WHERE state = 'failed' AND target_collection_id IS NOT NULL
+                """,
+                (_utc_now(),),
+            )
         self._conn.commit()
         return int(cur.rowcount)
 
-    def cancel_bot_job(self, job_id: int | None = None) -> BotJobRow | None:
+    def cancel_bot_job(
+        self,
+        job_id: int | None = None,
+        *,
+        owner_user_id: int | None = None,
+    ) -> BotJobRow | None:
         """Cancel a specific pending/awaiting job, or the most recent cancellable job."""
         if job_id is not None:
             job = self.get_bot_job(job_id)
             if not job or job.state not in {"pending", "awaiting_collection"}:
                 return None
+            if owner_user_id is not None and job.owner_user_id not in {None, owner_user_id}:
+                return None
             return self.update_bot_job(job.id, state="cancelled")
 
-        r = self._conn.execute(
-            """
-            SELECT id FROM bot_jobs
-            WHERE state IN ('pending', 'awaiting_collection')
-            ORDER BY id DESC LIMIT 1
-            """
-        ).fetchone()
+        if owner_user_id is not None:
+            r = self._conn.execute(
+                """
+                SELECT id FROM bot_jobs
+                WHERE state IN ('pending', 'awaiting_collection') AND owner_user_id = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (owner_user_id,),
+            ).fetchone()
+        else:
+            r = self._conn.execute(
+                """
+                SELECT id FROM bot_jobs
+                WHERE state IN ('pending', 'awaiting_collection')
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
         if not r:
             return None
         return self.update_bot_job(int(r["id"]), state="cancelled")
 
-    def get_bot_job_counts(self) -> dict[str, int]:
+    def get_bot_job_counts(self, *, owner_user_id: int | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
-        rows = self._conn.execute("SELECT state, COUNT(*) AS cnt FROM bot_jobs GROUP BY state").fetchall()
+        if owner_user_id is not None:
+            rows = self._conn.execute(
+                "SELECT state, COUNT(*) AS cnt FROM bot_jobs WHERE owner_user_id = ? GROUP BY state",
+                (owner_user_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT state, COUNT(*) AS cnt FROM bot_jobs GROUP BY state").fetchall()
         for r in rows:
             counts[str(r["state"])] = int(r["cnt"])
         return counts
+
+    # --- Multi-friend allowlist & per-user Telegram group bindings ---
+
+    def upsert_bot_user(
+        self,
+        user_id: int,
+        *,
+        role: str = "friend",
+        username: str | None = None,
+        chat_id: int | None = None,
+        chat_title: str | None = None,
+        enabled: bool = True,
+    ) -> BotUserRow:
+        now = _utc_now()
+        existing = self.get_bot_user(user_id)
+        if existing:
+            self._conn.execute(
+                """
+                UPDATE bot_users
+                SET role = ?,
+                    username = COALESCE(?, username),
+                    chat_id = COALESCE(?, chat_id),
+                    chat_title = COALESCE(?, chat_title),
+                    enabled = ?,
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (role, username, chat_id, chat_title, 1 if enabled else 0, now, int(user_id)),
+            )
+        else:
+            self._conn.execute(
+                """
+                INSERT INTO bot_users (
+                    user_id, username, role, chat_id, chat_title,
+                    pending_bind_code, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (int(user_id), username, role, chat_id, chat_title, 1 if enabled else 0, now, now),
+            )
+        self._conn.commit()
+        user = self.get_bot_user(user_id)
+        assert user is not None
+        return user
+
+    def get_bot_user(self, user_id: int) -> BotUserRow | None:
+        r = self._conn.execute(
+            """
+            SELECT user_id, username, role, chat_id, chat_title,
+                   pending_bind_code, enabled, created_at, updated_at
+            FROM bot_users WHERE user_id = ?
+            """,
+            (int(user_id),),
+        ).fetchone()
+        if not r:
+            return None
+        return BotUserRow(
+            user_id=r["user_id"],
+            username=r["username"],
+            role=r["role"],
+            chat_id=r["chat_id"],
+            chat_title=r["chat_title"],
+            pending_bind_code=r["pending_bind_code"],
+            enabled=bool(r["enabled"]),
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
+
+    def get_bot_user_by_chat_id(self, chat_id: int) -> BotUserRow | None:
+        r = self._conn.execute(
+            """
+            SELECT user_id, username, role, chat_id, chat_title,
+                   pending_bind_code, enabled, created_at, updated_at
+            FROM bot_users WHERE chat_id = ? AND enabled = 1
+            LIMIT 1
+            """,
+            (int(chat_id),),
+        ).fetchone()
+        if not r:
+            return None
+        return BotUserRow(
+            user_id=r["user_id"],
+            username=r["username"],
+            role=r["role"],
+            chat_id=r["chat_id"],
+            chat_title=r["chat_title"],
+            pending_bind_code=r["pending_bind_code"],
+            enabled=bool(r["enabled"]),
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
+
+    def list_bot_users(self, *, enabled_only: bool = False) -> list[BotUserRow]:
+        where = "WHERE enabled = 1" if enabled_only else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT user_id, username, role, chat_id, chat_title,
+                   pending_bind_code, enabled, created_at, updated_at
+            FROM bot_users {where}
+            ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, user_id ASC
+            """
+        ).fetchall()
+        return [
+            BotUserRow(
+                user_id=r["user_id"],
+                username=r["username"],
+                role=r["role"],
+                chat_id=r["chat_id"],
+                chat_title=r["chat_title"],
+                pending_bind_code=r["pending_bind_code"],
+                enabled=bool(r["enabled"]),
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]
+
+    def disable_bot_user(self, user_id: int) -> bool:
+        cur = self._conn.execute(
+            "UPDATE bot_users SET enabled = 0, pending_bind_code = NULL, updated_at = ? WHERE user_id = ? AND role != 'owner'",
+            (_utc_now(), int(user_id)),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def set_user_bind_code(self, user_id: int, code: str) -> BotUserRow | None:
+        self._conn.execute(
+            "UPDATE bot_users SET pending_bind_code = ?, updated_at = ? WHERE user_id = ? AND enabled = 1",
+            (code, _utc_now(), int(user_id)),
+        )
+        self._conn.commit()
+        return self.get_bot_user(user_id)
+
+    def bind_user_chat(self, user_id: int, chat_id: int, chat_title: str) -> BotUserRow | None:
+        self._conn.execute(
+            """
+            UPDATE bot_users
+            SET chat_id = ?, chat_title = ?, pending_bind_code = NULL, updated_at = ?
+            WHERE user_id = ? AND enabled = 1
+            """,
+            (int(chat_id), chat_title, _utc_now(), int(user_id)),
+        )
+        self._conn.commit()
+        return self.get_bot_user(user_id)

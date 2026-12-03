@@ -128,6 +128,7 @@ class TelegramClient:
         *,
         api_base_url: str = DEFAULT_TELEGRAM_API_BASE,
         allowed_chat_id: int | None = None,
+        allowed_chat_ids: set[int] | None = None,
         allowed_reply_chat_ids: set[int] | None = None,
         http_client: httpx.Client | None = None,
         max_retries: int = 4,
@@ -142,6 +143,9 @@ class TelegramClient:
         self._bot_token = bot_token.strip()
         self.api_base_url = api_base_url.rstrip("/")
         self.allowed_chat_id = allowed_chat_id
+        self.allowed_chat_ids: set[int] | None = set(allowed_chat_ids) if allowed_chat_ids is not None else (
+            {int(allowed_chat_id)} if allowed_chat_id is not None else None
+        )
         self.allowed_reply_chat_ids = set(allowed_reply_chat_ids) if allowed_reply_chat_ids else None
         self.max_retries = max_retries
         self.base_backoff_seconds = base_backoff_seconds
@@ -166,10 +170,21 @@ class TelegramClient:
     def _endpoint(self, method: str) -> str:
         return f"{self.api_base_url}/bot{self._bot_token}/{method}"
 
+    def allow_destination_chat(self, chat_id: int) -> None:
+        """Dynamically allow a newly verified private forum supergroup for multi-friend mode."""
+        if self.allowed_chat_ids is not None:
+            self.allowed_chat_ids.add(int(chat_id))
+        if self.allowed_reply_chat_ids is not None:
+            self.allowed_reply_chat_ids.add(int(chat_id))
+
+    def allow_reply_chat(self, chat_id: int) -> None:
+        if self.allowed_reply_chat_ids is not None:
+            self.allowed_reply_chat_ids.add(int(chat_id))
+
     def _enforce_chat_guard(self, chat_id: int) -> None:
-        if self.allowed_chat_id is not None and int(chat_id) != int(self.allowed_chat_id):
+        if self.allowed_chat_ids is not None and int(chat_id) not in self.allowed_chat_ids:
             raise TelegramDestinationError(
-                f"Refused request targeting chat_id={chat_id}; configured private archive chat_id is {self.allowed_chat_id}."
+                f"Refused request targeting chat_id={chat_id}; configured private archive chat_id(s): {sorted(self.allowed_chat_ids)}."
             )
 
     def _enforce_reply_chat_guard(self, chat_id: int) -> None:
@@ -178,9 +193,9 @@ class TelegramClient:
                 raise TelegramDestinationError(
                     f"Refused bot reply targeting unauthorized chat_id={chat_id}."
                 )
-        elif self.allowed_chat_id is not None and int(chat_id) != int(self.allowed_chat_id):
+        elif self.allowed_chat_ids is not None and int(chat_id) not in self.allowed_chat_ids:
             raise TelegramDestinationError(
-                f"Refused bot reply targeting chat_id={chat_id}; configured archive chat_id is {self.allowed_chat_id}."
+                f"Refused bot reply targeting chat_id={chat_id}; configured archive chat_id(s): {sorted(self.allowed_chat_ids)}."
             )
 
     def _enforce_thread_guard(self, message_thread_id: int | None) -> int:
@@ -346,9 +361,16 @@ class TelegramClient:
     def get_chat_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
         return self._call("getChatMember", data={"chat_id": str(chat_id), "user_id": str(user_id)})
 
-    def verify_private_forum_destination(self, chat_id: int, bot_id: int | None = None) -> dict[str, Any]:
+    def verify_private_forum_destination(
+        self,
+        chat_id: int,
+        bot_id: int | None = None,
+        *,
+        enforce_allowlist: bool = True,
+    ) -> dict[str, Any]:
         """Verify chat is a private supergroup with forum Topics enabled and bot has admin topic rights."""
-        self._enforce_chat_guard(chat_id)
+        if enforce_allowlist:
+            self._enforce_chat_guard(chat_id)
         if bot_id is None:
             me = self.get_me()
             bot_id = int(me["id"])

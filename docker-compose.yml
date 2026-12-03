@@ -1,0 +1,26 @@
+services:
+  igarchive-bot:
+    build: .
+    container_name: igarchive-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Stores archive.db, config.json, downloads/, and derivatives/ persistently.
+      # Copy your ~/.local/share/igarchive/{config.json,archive.db} into ./data/ first
+      # (or run `docker compose run --rm igarchive-bot setup`).
+      - ./data:/data
+      # Optional: mount a read-only Netscape cookies.txt for authenticated Instagram posts
+      # - ./cookies.txt:/data/cookies.txt:ro
+    command:
+      - bot
+      - --downloads-dir
+      - /data/downloads
+      # Uncomment if mounting ./cookies.txt above:
+      # - --cookies
+      # - /data/cookies.txt
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -119,12 +119,19 @@ def build_plan(
     db: ArchiveDB,
     config: ArchiveConfig,
     collection_name: str | None = None,
+    collection_id: int | None = None,
     limit: int | None = None,
     only_failed: bool = False,
     compress_oversized: bool = False,
 ) -> MigrationPlan:
     """Inspect SQLite archive state and disk files to build an accurate preflight plan."""
-    if collection_name:
+    if collection_id is not None:
+        col = db.get_collection_by_id(collection_id)
+        if not col:
+            raise ValueError(f"Collection id={collection_id} not found in archive DB.")
+        target_collections = [col]
+        scope = f"collection:{col.name}"
+    elif collection_name:
         col = db.get_collection(collection_name)
         if not col:
             raise ValueError(f"Collection not found in archive DB: '{collection_name}'. Run `scan` first.")
