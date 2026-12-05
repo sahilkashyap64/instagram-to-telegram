@@ -7,58 +7,75 @@ Run `igarchive bot` 24/7 without keeping your laptop open, and optionally share 
 ---
 
 ## Table of Contents
-1. [Option 1 — Android Phone via Termux (\$0/mo, Residential IP)](#option-1--android-phone-via-termux-0mo-residential-ip)
-2. [Option 2 — Home Server / Raspberry Pi via Docker Compose (\$0/mo, Residential IP)](#option-2--home-server--raspberry-pi-via-docker-compose-0mo-residential-ip)
+1. [Option 1 — Android Phone via Termux ($0/mo, Residential IP)](#option-1--android-phone-via-termux-0mo-residential-ip)
+2. [Option 2 — Home Server / Raspberry Pi via Docker Compose ($0/mo, Residential IP)](#option-2--home-server--raspberry-pi-via-docker-compose-0mo-residential-ip)
 3. [Option 3 — Cloud VPS + Home Tailscale Exit Node](#option-3--cloud-vps--home-tailscale-exit-node)
 4. [Option 4 — macOS Auto-Start Background Service (`launchd`)](#option-4--macos-auto-start-background-service-launchd)
 5. [Multi-Friend Mode (Allowlisted Friends with Isolated Private Groups)](#multi-friend-mode-allowlisted-friends-with-isolated-private-groups)
 
 ---
 
-## Option 1 — Android Phone via Termux (\$0/mo, Residential IP)
+## Option 1 — Android Phone via Termux ($0/mo, Residential IP)
 
 Works great on either a **spare old Android phone** (24/7 on home Wi-Fi) or your **current daily phone** (using the one-tap `--once` widget so battery impact is near zero!).
 
 ### 1. Install Termux (F-Droid / GitHub ONLY)
-Install Termux from **[F-Droid](https://f-droid.org/packages/com.termux/)** or **[GitHub Releases](https://github.com/termux/termux-app/releases)**. Do **not** install the outdated Google Play Store version.
+1. Install Termux from **[F-Droid](https://f-droid.org/packages/com.termux/)** or **[GitHub Releases](https://github.com/termux/termux-app/releases)** *(pick the `arm64-v8a` APK)*. Do **not** install the outdated Google Play Store version.
+2. *(Optional, great for a daily phone)* Also install **[Termux:Widget](https://f-droid.org/packages/com.termux.widget/)** from F-Droid.
 
 ### 2. Run the Automated Installer inside Termux
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sahilkashyap64/instagram-to-telegram/main/deploy/termux/install_termux.sh | bash
 ```
-Then edit `~/instagram-to-telegram/.env` (`IGARCHIVE_BOT_TOKEN=...`), and either copy your existing `~/.local/share/igarchive/{config.json,archive.db}` or run `python -m igarchive setup`.
 
-### 3. Choose 24/7 Mode OR One-Tap Battery-Saver Mode
+### 3. Save Your Bot Token & Bind Your Private Telegram Group
+```bash
+printf 'IGARCHIVE_BOT_TOKEN=PASTE_YOUR_BOT_TOKEN_HERE\n' > ~/instagram-to-telegram/.env
+chmod 600 ~/instagram-to-telegram/.env
 
-**A. 24/7 Always-On (best for a spare phone):**
+cd ~/instagram-to-telegram
+source .venv/bin/activate
+python -m igarchive setup
+```
+- When prompted to reuse the token from `dotenv`, press **Enter (`y`)**, send the one-time `/igarchive_setup_...` command inside your private Telegram forum group, press **Enter** in Termux, and confirm **`y`**.
+- *(Or copy an existing `~/.local/share/igarchive/{config.json,archive.db}` from your computer.)*
+- *(Optional for authenticated Instagram posts)* Save your Netscape `cookies.txt` to Android Downloads, then copy it into Termux (the scripts detect `~/cookies.txt` automatically):
+  ```bash
+  termux-setup-storage
+  cp ~/storage/downloads/cookies.txt ~/cookies.txt
+  chmod 600 ~/cookies.txt
+  ```
+
+### 4. Choose 24/7 Mode OR One-Tap Battery-Saver Mode
+
+**A. One-Tap Home-Screen Sync (best for your daily phone):**
+Telegram buffers incoming bot messages for **24 hours**. Share links to your bot all day, then tap a home-screen widget once to archive everything:
+```bash
+mkdir -p ~/.shortcuts
+cp ~/instagram-to-telegram/deploy/termux/widget_sync.sh "$HOME/.shortcuts/Sync IG Archive.sh"
+chmod +x "$HOME/.shortcuts/Sync IG Archive.sh"
+```
+Add the **Termux:Widget** shortcut to your Android home screen and tap **Sync IG Archive** whenever you want to sync.
+
+**B. 24/7 Always-On (best for a spare phone):**
 ```bash
 bash ~/instagram-to-telegram/deploy/termux/start_bot_tmux.sh
 ```
 This acquires `termux-wake-lock` and runs `igarchive bot` in a detached `tmux` session (`tmux attach -t igarchive-bot` to view logs; `Ctrl+B` then `D` to detach).
 
-**B. One-Tap Home-Screen Sync (best for your daily phone):**
-Telegram buffers incoming bot messages for **24 hours**. Share links to your bot all day, then tap a home-screen widget once to archive everything:
-1. Install **[Termux:Widget](https://f-droid.org/packages/com.termux.widget/)** from F-Droid.
-2. Copy the widget script:
-   ```bash
-   mkdir -p ~/.shortcuts
-   cp ~/instagram-to-telegram/deploy/termux/widget_sync.sh "~/.shortcuts/Sync IG Archive.sh"
-   chmod +x "~/.shortcuts/Sync IG Archive.sh"
-   ```
-3. Add the **Termux:Widget** shortcut to your Android home screen!
-
-### 4. Beat Android Background Killers & Protect Your Battery
+### 5. Beat Android Background Killers & Protect Your Battery
 - **Android 14+ Phantom Process Killer:** Enable **Developer Options → Disable child process restrictions** (prevents Android from killing `ffmpeg` / `gallery-dl` with `signal 9`).
 - **Android 12–13:** Run once via ADB from your computer:
   ```bash
   adb shell settings put global activity_manager_constants max_phantom_processes 2147483647
   ```
 - **OEM Battery Settings:** Set **Settings → Apps → Termux → Battery → Unrestricted** and check [dontkillmyapp.com](https://dontkillmyapp.com/) for your phone brand.
+- **BotFather Group Privacy:** For pasting raw links directly into Topics, make sure you ran `/setprivacy` → `Disable` for your bot in `@BotFather`.
 - **Battery safety for 24/7 spare phones:** Enable an **80% charge limit** (or use a cheap smart plug on a timer) so a continuously plugged-in battery does not swell.
 
 ---
 
-## Option 2 — Home Server / Raspberry Pi via Docker Compose (\$0/mo, Residential IP)
+## Option 2 — Home Server / Raspberry Pi via Docker Compose ($0/mo, Residential IP)
 
 1. Install [Docker Engine & Compose](https://docs.docker.com/engine/install/).
 2. Clone the repo and prepare `./data` + `.env`:

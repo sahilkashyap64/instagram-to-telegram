@@ -198,7 +198,7 @@ Press `Ctrl+C` for graceful shutdown. Any interrupted jobs are persisted in SQLi
 Want to run the bot without your laptop or share it with a small group of allowlisted friends (each with their own private Telegram forum group)?
 
 See the full **[Deployment & Multi-Friend Hosting Guide (`DEPLOY.md`)](DEPLOY.md)** for ready-to-run setups covering:
-- **Android Phone via Termux** ([`deploy/termux/`](deploy/termux/)) — 24/7 `tmux` + wake-lock or one-tap **Termux:Widget** `--once` sync (\$0/mo, residential IP!)
+- **Android Phone via Termux** ([`deploy/termux/`](deploy/termux/)) — 24/7 `tmux` + wake-lock or one-tap **Termux:Widget** `--once` sync ($0/mo, residential IP!)
 - **Home Server / Raspberry Pi** ([`docker-compose.yml`](docker-compose.yml)) — `docker compose up -d`
 - **Cloud VPS + Tailscale Exit Node** — avoid Instagram datacenter IP blocks
 - **macOS Auto-Start (`launchd`)** ([`deploy/macos/`](deploy/macos/)) — opt-in background service
