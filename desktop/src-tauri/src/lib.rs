@@ -42,7 +42,12 @@ pub struct PublicStatus {
 fn build_status(m: &ManagedApp) -> PublicStatus {
     let d = m.data.lock().expect("lock");
     let mut cols: Vec<CollectionRecord> = d.collections.values().cloned().collect();
-    cols.sort_by(|a, b| (a.id == "ALL_MEDIA_AUTO_COLLECTION").cmp(&(b.id == "ALL_MEDIA_AUTO_COLLECTION")).then_with(|| b.media_count.cmp(&a.media_count)));
+    cols.sort_by(|a, b| {
+        let a_all = a.id == "ALL_MEDIA_AUTO_COLLECTION"; let b_all = b.id == "ALL_MEDIA_AUTO_COLLECTION";
+        let a_new = if !a_all && a.synced_media_count > 0 && a.media_count > a.synced_media_count { a.media_count - a.synced_media_count } else { 0 };
+        let b_new = if !b_all && b.synced_media_count > 0 && b.media_count > b.synced_media_count { b.media_count - b.synced_media_count } else { 0 };
+        a_all.cmp(&b_all).then_with(|| b_new.cmp(&a_new)).then_with(|| b.media_count.cmp(&a.media_count))
+    });
     PublicStatus {
         archive_dir: d.archive_dir.clone(),
         instagram_connected: d.instagram.as_ref().map(|s| s.is_valid()).unwrap_or(false),
@@ -118,8 +123,24 @@ async fn refresh_collections(app: AppHandle, m: State<'_, ManagedApp>) -> Result
     let _ = app.emit("app-log", "Fetching your Instagram Saved Collections...");
     let cols = fetch_collections(&sess, &snap).await?;
     let n = cols.len();
-    { let mut d = m.data.lock().expect("lock"); for c in cols { d.collections.insert(c.id.clone(), c); } m.persist(&d); }
+    let mut updated: Vec<(String, u64)> = Vec::new();
+    let mut total_new: u64 = 0;
+    {
+        let mut d = m.data.lock().expect("lock");
+        for c in cols {
+            if c.id != "ALL_MEDIA_AUTO_COLLECTION" && c.synced_media_count > 0 && c.media_count > c.synced_media_count {
+                let diff = c.media_count - c.synced_media_count; total_new += diff; updated.push((c.name.clone(), diff));
+            }
+            d.collections.insert(c.id.clone(), c);
+        }
+        m.persist(&d);
+    }
     let _ = app.emit("app-log", format!("Loaded {n} Saved Collection(s)."));
+    if total_new > 0 {
+        updated.sort_by(|a, b| b.1.cmp(&a.1));
+        let summary = updated.iter().take(8).map(|(nm, df)| format!("{nm} (+{df})")).collect::<Vec<_>>().join(", ");
+        let _ = app.emit("app-log", format!("NEW POSTS FOUND! {total_new} new post(s) across {} collection(s): {summary}", updated.len()));
+    } else { let _ = app.emit("app-log", "All synced collections are up to date — no new posts found."); }
     Ok(build_status(&m))
 }
 

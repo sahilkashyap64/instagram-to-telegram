@@ -22,6 +22,7 @@ pub struct CollectionRecord {
     pub slug: String,
     #[serde(default)] pub collection_type: String,
     #[serde(default)] pub media_count: u64,
+    #[serde(default)] pub synced_media_count: u64,
     #[serde(default)] pub done: bool,
     #[serde(default)] pub cursor: String,
     #[serde(default)] pub downloaded_ids: BTreeSet<String>,
@@ -91,12 +92,27 @@ pub fn scan_offline_posts(archive_dir: &Path, state: &AppStateData) -> Vec<Offli
         if slug.starts_with('.') { continue; }
         let (col_id, col_name) = slug_to_col.get(&slug).copied().unwrap_or((slug.as_str(), slug.as_str()));
         let Ok(files) = fs::read_dir(&dir) else { continue; };
+        let mut json_files = Vec::new();
+        let mut sibling_media: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for f in files.flatten() {
             let fp = f.path();
-            if fp.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            if !fp.is_file() { continue; }
+            let ext = fp.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "json" { json_files.push(fp); }
+            else if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "jpg" | "jpeg" | "png" | "webp") {
+                if let Some(stem) = fp.file_stem().and_then(|x| x.to_str()) {
+                    sibling_media.entry(stem.split('_').next().unwrap_or(stem).to_string()).or_default().push(fp);
+                }
+            }
+        }
+        for paths in sibling_media.values_mut() { paths.sort(); }
+        for fp in json_files {
+            let stem = fp.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_string();
             let Ok(raw) = fs::read_to_string(&fp) else { continue; };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue; };
-            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let id = v.get("id").or_else(|| v.get("item_id")).or_else(|| v.get("pk"))
+                .and_then(|x| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string())))
+                .filter(|x| !x.is_empty()).unwrap_or_else(|| stem.clone());
             if id.is_empty() { continue; }
             let mut media = Vec::new();
             if let Some(arr) = v.get("media_files").and_then(|x| x.as_array()) {
@@ -104,23 +120,28 @@ pub fn scan_offline_posts(archive_dir: &Path, state: &AppStateData) -> Vec<Offli
                     let filename = m.get("filename").and_then(|x| x.as_str()).unwrap_or("");
                     let media_type = m.get("media_type").and_then(|x| x.as_str()).unwrap_or("photo");
                     let full = dir.join(filename);
-                    if full.is_file() {
-                        media.push(OfflineMediaFile { path: full.to_string_lossy().to_string(), filename: filename.into(), media_type: media_type.into(), size_bytes: fs::metadata(&full).map(|md| md.len()).unwrap_or(0) });
-                    }
+                    if full.is_file() { media.push(OfflineMediaFile { path: full.to_string_lossy().to_string(), filename: filename.into(), media_type: media_type.into(), size_bytes: fs::metadata(&full).map(|md| md.len()).unwrap_or(0) }); }
+                }
+            } else if let Some(paths) = sibling_media.get(&stem).or_else(|| sibling_media.get(&id)) {
+                for full in paths {
+                    let filename = full.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let media_type = if matches!(ext.as_str(), "mp4" | "mov" | "m4v") { "video" } else { "photo" };
+                    media.push(OfflineMediaFile { path: full.to_string_lossy().to_string(), filename, media_type: media_type.into(), size_bytes: fs::metadata(full).map(|md| md.len()).unwrap_or(0) });
                 }
             }
             if !media.is_empty() {
+                let username = v.get("username").or_else(|| v.get("author_username")).and_then(|x| x.as_str())
+                    .or_else(|| v.get("user").and_then(|u| u.get("username")).and_then(|x| x.as_str())).unwrap_or("");
+                let caption = v.get("caption").and_then(|x| x.as_str())
+                    .or_else(|| v.get("caption_text").and_then(|x| x.as_str()))
+                    .or_else(|| v.get("caption").and_then(|c| c.get("text")).and_then(|x| x.as_str())).unwrap_or("");
                 posts.push(OfflinePost {
-                    id,
-                    code: v.get("code").and_then(|x| x.as_str()).unwrap_or("").into(),
-                    collection_id: col_id.into(),
-                    collection_name: col_name.into(),
-                    collection_slug: slug.clone(),
-                    username: v.get("username").and_then(|x| x.as_str()).unwrap_or("").into(),
-                    caption: v.get("caption").and_then(|x| x.as_str()).unwrap_or("").into(),
+                    id, code: v.get("code").or_else(|| v.get("shortcode")).and_then(|x| x.as_str()).unwrap_or("").into(),
+                    collection_id: col_id.into(), collection_name: col_name.into(), collection_slug: slug.clone(),
+                    username: username.into(), caption: caption.into(),
                     taken_at: v.get("taken_at").and_then(|x| x.as_str()).unwrap_or("").into(),
-                    source_url: v.get("source_url").and_then(|x| x.as_str()).unwrap_or("").into(),
-                    media,
+                    source_url: v.get("source_url").or_else(|| v.get("url")).and_then(|x| x.as_str()).unwrap_or("").into(), media,
                 });
             }
         }

@@ -23,6 +23,8 @@ pub struct BatchDownloadOptions {
     pub cooldown_minutes: u64,
     pub base_delay_secs: f64,
     pub skip_done: bool,
+    #[serde(default)]
+    pub new_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +141,7 @@ async fn fetch_collections_attempt(session: &InstagramSession, existing: &AppSta
                     slug: slugify(&name, &id), id, name,
                     collection_type: item.get("collection_type").or_else(|| item.get("type")).and_then(|v| v.as_str()).unwrap_or("MEDIA").into(),
                     media_count: item.get("collection_media_count").or_else(|| item.get("media_count")).and_then(|v| v.as_u64()).unwrap_or(0),
+                    synced_media_count: prev.map(|p| p.synced_media_count).unwrap_or(0),
                     done: prev.map(|p| p.done).unwrap_or(false),
                     cursor: prev.map(|p| p.cursor.clone()).unwrap_or_default(),
                     downloaded_ids: prev.map(|p| p.downloaded_ids.clone()).unwrap_or_default(),
@@ -215,15 +218,17 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
     for cid in &opts.collection_ids {
         if cancel.load(Ordering::Relaxed) { summary.stopped_reason = "user_stopped".into(); break; }
         let Some(snap) = state.collections.get(cid).cloned() else { continue; };
-        if opts.skip_done && snap.done {
-            on_log(&format!("[skip] '{}' already complete ({} posts saved offline)", snap.name, snap.downloaded_ids.len()));
+        let has_new = snap.media_count > snap.synced_media_count;
+        if opts.skip_done && snap.done && !has_new {
+            on_log(&format!("[skip] '{}' already up to date ({} posts)", snap.name, snap.downloaded_ids.len()));
             continue;
         }
         let col_dir = root.join(&snap.slug);
         fs::create_dir_all(&col_dir).map_err(|e| e.to_string())?;
-        let mut cursor = if snap.done { String::new() } else { snap.cursor.clone() };
-        on_log(&format!("\n-> Collection '{}' (saved {}/{}, resuming={})", snap.name, snap.downloaded_ids.len(), snap.media_count, !cursor.is_empty()));
-        let mut finished_col = false;
+        let mut cursor = if snap.done || opts.new_only { String::new() } else { snap.cursor.clone() };
+        let mode_label = if opts.new_only && !snap.downloaded_ids.is_empty() { "new-only" } else if !cursor.is_empty() { "resuming" } else { "full" };
+        on_log(&format!("\n-> Collection '{}' (saved {}/{}, mode={mode_label})", snap.name, snap.downloaded_ids.len(), snap.media_count));
+        let (mut finished_col, mut consecutive_known, mut caught_up) = (false, 0usize, false);
 
         loop {
             if cancel.load(Ordering::Relaxed) { summary.stopped_reason = "user_stopped".into(); break; }
@@ -242,27 +247,35 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
                 } else {
                     if let Some(c) = state.collections.get_mut(cid) { c.cursor = cursor.clone(); c.done = false; c.last_synced_at = Utc::now().to_rfc3339(); }
                     on_save(state);
-                    on_log(&format!("[batch] Paused cleanly after {batch_new} new posts. Progress & resume cursor saved!"));
+                    on_log(&format!("[batch] Paused cleanly after {batch_new} new posts."));
                     summary.stopped_reason = "batch_limit".into();
                     return Ok(summary);
                 }
             }
 
-            let mut url = if cid == "ALL_MEDIA_AUTO_COLLECTION" { "https://i.instagram.com/api/v1/feed/saved/posts/?include_igtv_preview=false".to_string() } else { format!("https://i.instagram.com/api/v1/feed/collection/{cid}/?include_igtv_preview=false") };
+            let mut url = if cid == "ALL_MEDIA_AUTO_COLLECTION" {
+                "https://i.instagram.com/api/v1/feed/saved/posts/?include_igtv_preview=false".to_string()
+            } else {
+                format!("https://i.instagram.com/api/v1/feed/collection/{cid}/?include_igtv_preview=false")
+            };
             if !cursor.is_empty() { url.push_str("&max_id="); url.push_str(&url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()); }
             let resp = match client.get(&url).send().await {
                 Ok(r) => r,
                 Err(e) => { on_log(&format!("[warn] Network error: {e}")); summary.stopped_reason = "rate_limited".into(); on_save(state); return Ok(summary); }
             };
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+            let mut status = resp.status().as_u16();
+            let mut body = resp.text().await.unwrap_or_default();
+            if status == 404 && cid != "ALL_MEDIA_AUTO_COLLECTION" {
+                if let Ok(r2) = client.get(&url.replace("/?", "/posts/?")).send().await { status = r2.status().as_u16(); body = r2.text().await.unwrap_or_default(); }
+            }
             if let Some(reason) = check_rate_limit(status, &body) {
                 if let Some(c) = state.collections.get_mut(cid) { c.cursor = cursor.clone(); c.done = false; }
                 on_save(state);
-                on_log(&format!("[STOPPED SAFELY] {reason}. Progress saved — rest 15–60 min, then click Resume."));
+                on_log(&format!("[STOPPED SAFELY] {reason}. Progress saved."));
                 summary.stopped_reason = "rate_limited".into();
                 return Ok(summary);
             }
+            if status >= 400 { on_log(&format!("[warn] HTTP {status} for '{}'", snap.name)); summary.stopped_reason = "rate_limited".into(); on_save(state); return Ok(summary); }
             let Ok(parsed) = serde_json::from_str::<Value>(&body) else { summary.stopped_reason = "rate_limited".into(); on_save(state); return Ok(summary); };
             let items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
@@ -271,10 +284,18 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
                 let media = entry.get("media").unwrap_or(entry);
                 let pk = media.get("pk").and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string()))).or_else(|| media.get("id").and_then(|v| v.as_str()).map(String::from)).unwrap_or_default();
                 if pk.is_empty() { summary.skipped_broken += 1; continue; }
-                if state.collections.get(cid).map(|c| c.downloaded_ids.contains(&pk)).unwrap_or(false) { summary.skipped_existing += 1; continue; }
+                if state.collections.get(cid).map(|c| c.downloaded_ids.contains(&pk)).unwrap_or(false) {
+                    summary.skipped_existing += 1;
+                    if opts.new_only && !snap.downloaded_ids.is_empty() {
+                        consecutive_known += 1;
+                        if consecutive_known >= 8 { caught_up = true; break; }
+                    }
+                    continue;
+                }
+                consecutive_known = 0;
+
                 let dls = extract_media(media);
                 if dls.is_empty() { summary.skipped_broken += 1; continue; }
-
                 let code = media.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let username = media.get("user").and_then(|u| u.get("username")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let caption = media.get("caption").and_then(|c| c.get("text")).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -285,11 +306,11 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
                 let mut ok_post = true;
                 for (idx, dl) in dls.iter().enumerate() {
                     let fname = format!("{pk}_{:02}.{}", idx + 1, dl.ext);
+                    let dest = col_dir.join(&fname);
+                    if dest.is_file() { saved_files.push(json!({"filename": fname, "media_type": dl.media_type, "size_bytes": fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)})); continue; }
                     match cdn.get(&dl.url).send().await {
                         Ok(r) if r.status().is_success() => match r.bytes().await {
-                            Ok(bytes) => if fs::write(col_dir.join(&fname), &bytes).is_ok() {
-                                saved_files.push(json!({"filename": fname, "media_type": dl.media_type, "size_bytes": bytes.len()}));
-                            } else { ok_post = false; },
+                            Ok(bytes) => if fs::write(&dest, &bytes).is_ok() { saved_files.push(json!({"filename": fname, "media_type": dl.media_type, "size_bytes": bytes.len()})); } else { ok_post = false; },
                             Err(_) => { ok_post = false; }
                         },
                         _ => { ok_post = false; }
@@ -299,19 +320,14 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
                     let meta = json!({"id": pk, "code": code, "username": username, "caption": caption, "taken_at": taken_at, "source_url": source_url, "collection_id": cid, "collection_name": snap.name, "media_files": saved_files});
                     let _ = fs::write(col_dir.join(format!("{pk}.json")), serde_json::to_string_pretty(&meta).unwrap_or_default());
                     if let Some(c) = state.collections.get_mut(cid) { c.downloaded_ids.insert(pk.clone()); c.last_synced_at = Utc::now().to_rfc3339(); }
-                    summary.downloaded_new += 1;
-                    batch_new += 1;
-                    on_save(state);
-                    on_log(&format!("  + [{batch_new}] @{} ({} file{})", if username.is_empty() { "instagram" } else { &username }, saved_files.len(), if saved_files.len() == 1 { "" } else { "s" }));
+                    summary.downloaded_new += 1; batch_new += 1; on_save(state);
+                    on_log(&format!("  + NEW [{batch_new}] @{} ({} file{})", if username.is_empty() { "instagram" } else { &username }, saved_files.len(), if saved_files.len() == 1 { "" } else { "s" }));
                     if sleep_jittered(opts.base_delay_secs, &cancel).await { summary.stopped_reason = "user_stopped".into(); break; }
                 } else { summary.skipped_broken += 1; }
             }
 
-            if cancel.load(Ordering::Relaxed) {
-                if let Some(c) = state.collections.get_mut(cid) { c.cursor = cursor.clone(); c.done = false; }
-                on_save(state);
-                break;
-            }
+            if caught_up { on_log(&format!("  ✓ Caught up on '{}' — stopped early!", snap.name)); finished_col = true; break; }
+            if cancel.load(Ordering::Relaxed) { if let Some(c) = state.collections.get_mut(cid) { c.cursor = cursor.clone(); c.done = false; } on_save(state); break; }
             let more = parsed.get("more_available").and_then(|v| v.as_bool()).unwrap_or(false);
             let next = parsed.get("next_max_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !more || next.is_empty() || next == cursor { finished_col = true; break; }
@@ -321,9 +337,9 @@ where FLog: FnMut(&str), FSave: FnMut(&AppStateData) {
             if sleep_jittered(opts.base_delay_secs, &cancel).await { summary.stopped_reason = "user_stopped".into(); break; }
         }
         if finished_col {
-            if let Some(c) = state.collections.get_mut(cid) { c.done = true; c.cursor.clear(); c.last_synced_at = Utc::now().to_rfc3339(); }
+            if let Some(c) = state.collections.get_mut(cid) { c.done = true; c.synced_media_count = c.media_count; c.cursor.clear(); c.last_synced_at = Utc::now().to_rfc3339(); }
             on_save(state);
-            on_log(&format!("✓ Finished collection '{}'", snap.name));
+            on_log(&format!("✓ Up to date: '{}'", snap.name));
         }
     }
     Ok(summary)
