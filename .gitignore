@@ -38,3 +38,8 @@ saved/
 
 # macOS
 .DS_Store
+
+# Tauri desktop build artifacts
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/

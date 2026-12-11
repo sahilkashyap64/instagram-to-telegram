@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>IG Archive Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo-dot">IG</div>
+        <div><div class="brand-title">IG Archive Studio</div><div class="brand-sub">Offline + Telegram Backup</div></div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-view="connect" onclick="showView('connect')"><span>1. Connect Instagram</span><span id="navBadgeIg" class="dot warn"></span></button>
+        <button class="nav-item" data-view="download" onclick="showView('download')"><span>2. Download Offline</span><span id="navBadgeCols" class="mini-count">0</span></button>
+        <button class="nav-item" data-view="library" onclick="showView('library')"><span>3. Offline Library</span></button>
+        <button class="nav-item" data-view="telegram" onclick="showView('telegram')"><span>4. Sync to Telegram</span><span id="navBadgeTg" class="dot"></span></button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="folder-label">Offline Save Folder</div>
+        <div id="sidebarArchivePath" class="folder-path">Loading...</div>
+        <button class="btn secondary full" onclick="openFolder()">Open Folder</button>
+      </div>
+    </aside>
+    <main class="main">
+      <section id="view-connect" class="view">
+        <h1>Connect Your Instagram</h1>
+        <p class="lead">Everything stays 100% private on your computer. Your login cookies never leave your device.</p>
+        <div class="card highlight">
+          <h2>Easiest Way: Built-In Instagram Login</h2>
+          <p>Sign into Instagram normally inside this app (works with 2FA &amp; Facebook login), then click <strong>Finish Login</strong>.</p>
+          <div class="row">
+            <button class="btn primary" onclick="openIgLogin()">Log in with Instagram</button>
+            <button class="btn success" onclick="finishIgLogin()">I'm Logged In — Finish &amp; Load Collections</button>
+          </div>
+          <div id="igLoginStatus" class="status-msg"></div>
+        </div>
+        <details class="card">
+          <summary class="summary-toggle">Advanced: Paste Cookies Manually (cookies.txt, Cookie-Editor JSON, or sessionid)</summary>
+          <div style="margin-top:12px;">
+            <textarea id="pasteCookiesInput" rows="3" placeholder="Paste cookies.txt, Cookie-Editor JSON, Cookie header, or sessionid..."></textarea>
+            <button class="btn secondary" onclick="savePastedCookies()">Save Pasted Cookies &amp; Load Collections</button>
+          </div>
+        </details>
+        <div class="card">
+          <h2>Offline Backup Folder</h2>
+          <div class="row">
+            <input id="archiveDirInput" type="text" style="flex:1;margin:0;" />
+            <button class="btn secondary" onclick="saveArchiveDir()">Save Folder</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-download" class="view hidden">
+        <div class="view-head">
+          <div><h1>Download Saved Collections Offline</h1><p class="lead">Saves every photo, Reel, carousel, and caption JSON locally with anti-flag batch protection.</p></div>
+          <button class="btn secondary" onclick="refreshCollections()">Refresh Collections</button>
+        </div>
+        <div class="card">
+          <div class="row between" style="margin-bottom:10px;">
+            <div class="row">
+              <button class="btn secondary" onclick="selectCollections('incomplete')">Select Incomplete</button>
+              <button class="btn secondary" onclick="selectCollections('named')">Select All Named</button>
+              <button class="btn secondary" onclick="selectCollections('none')">Clear</button>
+              <input id="colSearch" type="text" placeholder="Search..." oninput="renderCollections()" style="width:180px;margin:0;" />
+            </div>
+            <span id="colSelectionBadge" class="pill-badge">0 selected</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th style="width:36px;"></th><th>Collection</th><th style="width:200px;">Offline Progress</th><th style="width:110px;">Status</th></tr></thead>
+              <tbody id="collectionsTbody"><tr><td colspan="4" class="muted">Connect Instagram first to load your Saved Collections.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Anti-Flag Safe Batching &amp; Resume</h2>
+          <div class="warn-banner">Download in small batches to protect your Instagram account. Cursors save automatically at page boundaries, and the app halts immediately on rate-limit or verification warnings.</div>
+          <div class="preset-grid">
+            <button id="preset-safe" class="preset active" onclick="setPreset('safe')"><strong>Safe / Anti-Flag (Recommended)</strong><span>150 posts/batch · 3.5s delay · Pause after batch</span></button>
+            <button id="preset-balanced" class="preset" onclick="setPreset('balanced')"><strong>Balanced Auto-Cooldown</strong><span>300 posts/batch · 2.0s delay · 15 min rest</span></button>
+            <button id="preset-continuous" class="preset" onclick="setPreset('continuous')"><strong>Continuous (No Batch Cap)</strong><span>All remaining · 1.5s delay</span></button>
+          </div>
+          <div class="grid-3">
+            <div><label>Max New Posts / Batch (0 = all)</label><input id="optBatchLimit" type="number" min="0" value="150" /></div>
+            <div><label>Auto-Cooldown (min, 0 = pause)</label><input id="optCooldown" type="number" min="0" value="0" /></div>
+            <div><label>Delay Between Posts (sec)</label><input id="optDelay" type="number" min="0.5" step="0.5" value="3.5" /></div>
+          </div>
+          <label class="checkbox-row"><input id="optSkipDone" type="checkbox" checked /> Skip completed collections (saves API calls)</label>
+          <div class="row" style="margin-top:12px;">
+            <button class="btn primary" onclick="startBatchDownload()">Download / Resume Next Batch</button>
+            <button class="btn danger" onclick="stopRunningTask()">Stop Safely</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-library" class="view hidden">
+        <div class="view-head">
+          <div><h1>Offline Library Viewer</h1><p class="lead">Browse your downloaded videos, photos, and full captions completely offline.</p></div>
+          <div class="row">
+            <select id="libCollectionFilter" onchange="renderLibrary()"></select>
+            <input id="libSearch" type="text" placeholder="Search captions or @creators..." oninput="renderLibrary()" style="width:220px;margin:0;" />
+            <button class="btn secondary" onclick="loadLibrary()">Reload</button>
+          </div>
+        </div>
+        <div id="libraryGrid" class="media-grid"></div>
+      </section>
+
+      <section id="view-telegram" class="view hidden">
+        <h1>Sync Offline Archive to Telegram (Optional)</h1>
+        <p class="lead">Mirror your offline collections into a private Telegram supergroup — one Forum Topic per collection, zero duplicates.</p>
+        <div class="card">
+          <h2>Step 1 — Connect Bot &amp; Private Group</h2>
+          <div id="tgConnectedBanner" class="status-msg" style="margin-bottom:10px;"></div>
+          <div class="grid-2">
+            <div><label>1. Paste @BotFather Token (/newbot)</label><div class="row"><input id="tgBotToken" type="password" placeholder="123456:ABC..." style="flex:1;margin:0;" /><button class="btn secondary" onclick="verifyTelegramBot()">Verify Bot</button></div></div>
+            <div><label>2. Send this code in your Private Forum Group (#General)</label><div class="row"><input id="tgSetupCode" type="text" readonly style="flex:1;margin:0;font-family:monospace;" /><button class="btn primary" onclick="discoverTelegramGroup()">Find My Group</button></div></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Step 2 — Upload Selected Collections</h2>
+          <p>Uses the collections checked in <strong>Download Offline</strong> (or uploads all offline collections if none are checked).</p>
+          <div class="row">
+            <button class="btn primary" onclick="startTelegramUpload()">Start / Resume Telegram Upload</button>
+            <button class="btn danger" onclick="stopRunningTask()">Stop</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="log-panel">
+        <div class="row between" style="margin-bottom:6px;">
+          <div class="row"><strong style="font-size:12px;">Activity Log</strong><span id="runStateBadge" class="pill-badge">Idle</span></div>
+          <button class="btn secondary" style="padding:4px 10px;font-size:12px;" onclick="clearLog()">Clear</button>
+        </div>
+        <div id="logBox" class="log-box">Ready.</div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
